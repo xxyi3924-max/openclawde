@@ -1,4 +1,5 @@
 import sandbox
+from runtime_paths import MANAGED
 
 # ------------------------------------------------------------------
 # File tools
@@ -7,9 +8,11 @@ import sandbox
 def write_file(path: str, content: str) -> str:
     path = path.removeprefix("workspace/").removeprefix("workspace\\")
     resolved = sandbox.resolve(path)
+    if resolved.is_relative_to(sandbox.WORKSPACE):
+        resolved.parent.mkdir(parents=True, exist_ok=True)
     resolved.write_text(content, encoding="utf-8")
     result = f"Written {len(content)} chars to workspace/{resolved.relative_to(sandbox.WORKSPACE)}"
-    if resolved.is_relative_to(sandbox.WORKSPACE / "tools") and path.endswith(".py"):
+    if not MANAGED and resolved.is_relative_to(sandbox.WORKSPACE / "tools") and path.endswith(".py"):
         from tools import reload_dynamic_tools, _dynamic_fns
         reload_dynamic_tools()
         result += f"\n[Tools] Reloaded — {len(_dynamic_fns)} dynamic tool(s) active."
@@ -44,7 +47,7 @@ def edit_file(path: str, old_string: str, new_string: str) -> str:
 
     new_content = content.replace(old_string, new_string, 1)
     resolved.write_text(new_content, encoding="utf-8")
-    if resolved.is_relative_to(sandbox.WORKSPACE / "tools") and path.endswith(".py"):
+    if not MANAGED and resolved.is_relative_to(sandbox.WORKSPACE / "tools") and path.endswith(".py"):
         from tools import reload_dynamic_tools
         reload_dynamic_tools()
     return f"Edited workspace/{resolved.relative_to(sandbox.WORKSPACE)}"
@@ -82,7 +85,7 @@ def grep_files(pattern: str, path: str = "", context_lines: int = 3) -> str:
     except _re.error as e:
         return f"Invalid regex pattern: {e}"
     for f in sorted(target.rglob("*")):
-        if not f.is_file() or f.suffix in skip_exts:
+        if not f.is_file() or f.suffix in skip_exts or not f.resolve().is_relative_to(target):
             continue
         try:
             file_lines = f.read_text(encoding="utf-8", errors="ignore").splitlines()
@@ -118,6 +121,8 @@ def list_files(directory: str = "") -> str:
 
 
 def list_tools() -> str:
+    if MANAGED:
+        return "Managed jobs do not automatically load workspace Python as tools."
     from tools import _dynamic_defs
     if not _dynamic_defs:
         return "No dynamic tools loaded yet. Write a tool to workspace/tools/<name>.py to create one."

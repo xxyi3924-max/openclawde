@@ -1,5 +1,6 @@
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import sandbox
@@ -12,8 +13,9 @@ def _python_bin() -> str:
 
 
 def run_python(code: str, timeout: int = 30) -> str:
-    tmp = sandbox.WORKSPACE / "_run_tmp.py"
-    tmp.write_text(code, encoding="utf-8")
+    with tempfile.NamedTemporaryFile(dir=sandbox.WORKSPACE, suffix=".py", mode="w", encoding="utf-8", delete=False) as f:
+        tmp = Path(f.name)
+        f.write(code)
     try:
         r = subprocess.run(
             [_python_bin(), str(tmp)],

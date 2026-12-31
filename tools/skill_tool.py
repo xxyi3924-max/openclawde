@@ -9,7 +9,7 @@ _agent_run_fn = None  # set by agent.py: set_skill_runner(fn)
 
 
 def set_skill_runner(fn):
-    """fn(prompt: str) -> str — runs a sub-agent with the given prompt."""
+    """fn(prompt, allowed_tools) -> str — runs a sub-agent with the given tool subset."""
     global _agent_run_fn
     _agent_run_fn = fn
 
@@ -32,7 +32,7 @@ def invoke_skill(name: str, args: str = "") -> str:
         # Run in a sub-agent
         if _agent_run_fn is None:
             return f"[Skill:{name}] Sub-agent runner not available — returning inline.\n\n{expanded}"
-        result = _agent_run_fn(expanded)
+        result = _agent_run_fn(expanded, skill.allowed_tools)
         return f"[Skill:{name} result]\n{result}"
     else:
         # Inline: return the expanded prompt so the agent executes it directly

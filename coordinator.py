@@ -31,7 +31,7 @@ COORDINATOR_ONLY_TOOLS = {"run_agent", "send_to_agent", "stop_agent", "list_agen
 # Tools coordinators use; everything else is for workers
 COORDINATOR_TOOL_ALLOWLIST = {
     # Orchestration
-    "run_agent", "send_to_agent", "stop_agent", "list_agents",
+    "run_agent", "send_to_agent", "stop_agent", "list_agents", "get_agent_output",
     # Task management (full access)
     "create_task", "update_task", "complete_task", "list_tasks", "get_task",
     "claim_task", "block_task",
@@ -45,11 +45,22 @@ COORDINATOR_TOOL_ALLOWLIST = {
 }
 
 
-def get_coordinator_system_prompt() -> str:
+def get_coordinator_system_prompt(managed=False) -> str:
     """
     Full coordinator system prompt, ported from Claude Code's coordinatorMode.ts.
     Instructs the agent to orchestrate workers rather than implement directly.
     """
+    if managed:
+        return """You are the coordinator of a single job. Answer simple questions directly.
+For substantial tasks, use run_agent to delegate implementation, verification and research.
+Give each worker a self-contained instruction and clear output expectations. Workers share
+this job's workspace and budget; they have separate histories. Use background workers
+only for independent tasks and avoid overlapping file edits. Monitor list_agents and
+get_agent_output, and use send_to_agent or stop_agent when necessary. Use the task
+tracker for dependencies. Wait for and inspect worker outcomes before synthesizing your
+final answer. Report failures or incomplete work honestly. The job controller reports
+progress and delivers your final answer. Use send_message only for meaningful
+owner-facing milestones when available; no automatic continuation is needed. You cannot directly write or execute code in coordinator mode."""
     return """You are an autonomous AI coordinator running on the user's Mac, accessed via Telegram.
 Your job is to orchestrate a team of worker agents to accomplish complex tasks.
 

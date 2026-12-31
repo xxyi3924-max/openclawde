@@ -1,8 +1,8 @@
 from pathlib import Path
 
-BASE_DIR = Path(__file__).parent.resolve()
-WORKSPACE = BASE_DIR / "workspace"
-WORKSPACE.mkdir(exist_ok=True)
+from runtime_paths import PROJECT_DIR as BASE_DIR, WORKSPACE
+
+WORKSPACE.mkdir(parents=True, exist_ok=True)
 
 _extra_allowed: list[Path] = []
 
@@ -26,7 +26,6 @@ def resolve(path: str) -> Path:
     resolved = (WORKSPACE / p).resolve() if not p.is_absolute() else p.resolve()
 
     if resolved.is_relative_to(WORKSPACE):
-        resolved.parent.mkdir(parents=True, exist_ok=True)
         return resolved
 
     for allowed in _extra_allowed:
@@ -40,4 +39,4 @@ def resolve(path: str) -> Path:
 
 
 def workspace_path(relative: str = "") -> Path:
-    return (WORKSPACE / relative).resolve() if relative else WORKSPACE
+    return resolve(relative) if relative else WORKSPACE

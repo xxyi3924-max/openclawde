@@ -19,13 +19,12 @@ Fireworks       "fireworks" in base_url     extra_body thinking      msg.reasoni
 OpenRouter      "openrouter" in base_url    extra_body reasoning     msg.reasoning (string)
 xAI Grok-3-mini "grok-3-mini" in model     reasoning_effort kwarg   msg.reasoning_content
 Together AI     "together" in base_url      (always on for R1)      <think> tags in content
-Generic         fallback                    extra_body thinking      msg.reasoning_content
-                                            (ignored if unsupported)
+Generic         fallback                    no optional fields       msg.reasoning_content
 ────────────────────────────────────────────────────────────────────────────────
 """
 
-import re
 from typing import Optional
+from urllib.parse import urlsplit
 
 
 # ── Detection helpers ──────────────────────────────────────────────────────────
@@ -33,27 +32,19 @@ from typing import Optional
 def _m(model: str) -> str:
     return model.lower()
 
-def _b(base_url: str) -> str:
-    return (base_url or "").lower()
+def _host(base_url: str) -> str:
+    try:
+        return (urlsplit(base_url or "").hostname or "").lower()
+    except ValueError:
+        return ""
 
 
 def is_thinking_capable(provider: str, model: str, base_url: str) -> bool:
-    """True if this provider/model can produce thinking output at all."""
-    m, b = _m(model), _b(base_url)
-    if provider == "minimax":
-        return True
-    if "deepseek" in m or "deepseek" in b:
-        return True
-    if "fireworks" in b:
-        return True
-    if "openrouter" in b:
-        return True
-    if "grok-3-mini" in m:
-        return True
-    if "together" in b:
-        return True
-    # Generic OpenAI-compatible: may work, worth trying
-    return True
+    """Known adapter route, not a claim that an arbitrary hosted model can reason."""
+    host = _host(base_url)
+    return provider == "minimax" or host in {
+        "api.deepseek.com", "api.fireworks.ai", "openrouter.ai", "api.together.xyz",
+    } or (host == "api.x.ai" and model.lower().startswith("grok-3-mini"))
 
 
 def get_thinking_kwargs(
@@ -71,47 +62,42 @@ def get_thinking_kwargs(
     if not budget_tokens:
         return {}
 
-    m, b = _m(model), _b(base_url)
+    m, host = _m(model), _host(base_url)
 
     # MiniMax: reasoning_split flag; no token budget exposed
     if provider == "minimax":
         return {"extra_body": {"reasoning_split": True}}
 
     # DeepSeek-reasoner: thinking is always on — model name IS the trigger
-    if "deepseek-reasoner" in m:
+    if host == "api.deepseek.com" and "deepseek-reasoner" in m:
         return {}
 
     # DeepSeek-chat / V3.2 via DeepSeek API
-    if "deepseek" in b or ("deepseek" in m and "reasoner" not in m):
+    if host == "api.deepseek.com":
         return {"extra_body": {"thinking": {"type": "enabled"}}}
 
     # Fireworks AI: Anthropic-compatible thinking param with budget
-    if "fireworks" in b:
+    if host == "api.fireworks.ai":
         return {"extra_body": {"thinking": {
             "type": "enabled",
             "budget_tokens": max(budget_tokens, 1024),  # minimum enforced by Fireworks
         }}}
 
     # OpenRouter: unified reasoning param
-    if "openrouter" in b:
+    if host == "openrouter.ai":
         return {"extra_body": {"reasoning": {"max_tokens": budget_tokens}}}
 
     # xAI Grok-3-mini: native top-level kwarg (not extra_body)
-    if "grok-3-mini" in m:
+    if host == "api.x.ai" and m.startswith("grok-3-mini"):
         effort = "high" if budget_tokens >= 8000 else "low"
         return {"reasoning_effort": effort}
 
     # Together AI (DeepSeek-R1): thinking always embedded in content — no param
-    if "together" in b:
+    if host == "api.together.xyz":
         return {}
 
-    # Generic / unknown OpenAI-compatible: try Anthropic-style thinking.
-    # Many vLLM / local servers silently ignore unknown fields; real OpenAI
-    # returns a 400 which the loop catches and retries without thinking.
-    return {"extra_body": {"thinking": {
-        "type": "enabled",
-        "budget_tokens": budget_tokens,
-    }}}
+    # Do not probe an unknown server by sending a provider-specific parameter.
+    return {}
 
 
 def extract_thinking(
@@ -125,8 +111,12 @@ def extract_thinking(
     thinking_text is None when no thinking is present.
     answer_text is always the clean final answer (no <think> tags).
     """
-    m, b = _m(model), _b(base_url)
     content = msg.content or ""
+    embedded = None
+    if content.lstrip().startswith("<think>"):
+        before, marker, after = content.lstrip()[len("<think>"):].partition("</think>")
+        embedded = before.strip() or None
+        content = after.strip() if marker else ""  # unfinished reasoning is never an answer
 
     # MiniMax: reasoning_details array  →  [{type: "reasoning.text", text: "..."}]
     if provider == "minimax":
@@ -139,7 +129,7 @@ def extract_thinking(
                     parts.append(text)
             thinking = "\n".join(parts) or None
             return (thinking, content)
-        return (None, content)
+        return (embedded, content)
 
     # DeepSeek / Fireworks / xAI Grok-3-mini: reasoning_content field
     rc = getattr(msg, "reasoning_content", None)
@@ -151,15 +141,7 @@ def extract_thinking(
     if reasoning:
         return (reasoning, content)
 
-    # Together AI / any provider that embeds <think> tags in content
-    if "<think>" in content and "</think>" in content:
-        match = re.search(r"<think>(.*?)</think>(.*)", content, re.DOTALL)
-        if match:
-            thinking = match.group(1).strip() or None
-            answer = match.group(2).strip()
-            return (thinking, answer)
-
-    return (None, content)
+    return (embedded, content)
 
 
 def should_strip_thinking_from_history(
@@ -167,17 +149,23 @@ def should_strip_thinking_from_history(
     model: str,
     base_url: str,
 ) -> bool:
-    """
-    Whether to strip reasoning_content from assistant messages before passing
-    them back in multi-turn.
+    """Compatibility predicate for callers; durable chat history never stores reasoning."""
+    return not (provider == "minimax" or _host(base_url) in ("api.deepseek.com", "openrouter.ai"))
 
-    DeepSeek: MUST strip — passing reasoning_content back causes HTTP 400.
-    MiniMax: MUST NOT strip — reasoning_details must be preserved verbatim.
-    Others: safe either way; strip for cleanliness.
-    """
-    m, b = _m(model), _b(base_url)
-    if "deepseek" in b or "deepseek" in m:
-        return True
-    if provider == "minimax":
-        return False  # preserve for interleaved reasoning continuity
-    return True  # strip by default to keep history lean
+
+def in_flight_reasoning(msg, provider, base_url):
+    """Opaque provider fields for this tool exchange only, never durable chat history."""
+    host = _host(base_url)
+    if provider == "minimax" or host == "openrouter.ai":
+        details = getattr(msg, "reasoning_details", None)
+        if details:
+            return {"reasoning_details": details}
+    if host == "api.deepseek.com":
+        content = getattr(msg, "reasoning_content", None)
+        if isinstance(content, str):
+            return {"reasoning_content": content}
+    if host == "openrouter.ai":
+        content = getattr(msg, "reasoning", None)
+        if isinstance(content, str):
+            return {"reasoning": content}
+    return {}

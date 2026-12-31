@@ -5,8 +5,16 @@
   "openai_api_key": "sk-proj-...",
   "minimax_api_key": "sk-cp-...",
   "telegram_token": "YOUR_TELEGRAM_BOT_TOKEN",
-  "allow_from_chat_ids": [8421185791],
+  "_comment_owner": "Required: allow only your own private Telegram chat IDs. Run python -m examples.pair_telegram to discover yours on first setup.",
+  "allow_from_chat_ids": [],
+  "max_running_jobs": 2,
   "thinking_budget": 5000,
+  "_comment_profiles": "Optional alias: /new --profile bounded Task. Inherits the base model; limits count admissions and reported tokens, not money.",
+  "model_profiles": {
+    "bounded": {
+      "job_limits": {"max_model_calls": 12, "max_tool_calls": 32, "max_wall_seconds": 600, "max_total_tokens": 120000}
+    }
+  },
   "poll_interval": 1,
   "max_history": 60,
   "max_iterations": null,
@@ -17,11 +25,11 @@
   "max_tool_result_chars": 20000,
   "fallback_model": "MiniMax-M2.7",
   "fallback_cooldown_seconds": 60,
-  "telegram_proxy": "socks5h://127.0.0.1:2080",
+  "telegram_proxy": null,
 
   "_comment_phase2": "Permission tiers — added in Phase 2",
-  "autonomous": true,
-  "auto_approve_level": "HIGH",
+  "autonomous": false,
+  "auto_approve_level": "LOW",
 
   "_comment_phase4": "Task tracker — added in Phase 4",
   "task_db": "memory/tasks.db",

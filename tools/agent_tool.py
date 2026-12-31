@@ -32,23 +32,40 @@ import threading
 from pathlib import Path
 from typing import Optional
 
+from runtime_paths import MANAGED, STATE_DIR
 from tools import agent_registry
 
 _agent_factory = None     # set by agent.py via set_agent_factory()
 _output_dir: Optional[Path] = None
 
+# Managed workers publish their final outcome only after their background agents finish.
+_threads_lock = threading.Lock()
+_threads: list[threading.Thread] = []
+_background_failed = False
+_background_slots = threading.BoundedSemaphore(4)
+
+
+def wait_for_background() -> bool:
+    """Join this job's children. Its controller may still cancel the whole process."""
+    with _threads_lock:
+        active = list(_threads)
+    for thread in active:
+        thread.join()
+    return not _background_failed
+
+
 # Tools sub-agents are NOT allowed to use (prevents infinite nesting)
-_SUB_AGENT_BLOCKED_TOOLS = {"run_agent", "send_to_agent", "stop_agent"}
+_SUB_AGENT_BLOCKED_TOOLS = {"run_agent", "send_to_agent", "stop_agent", "invoke_skill", "list_agents"}
 
 
 def set_agent_factory(fn, output_dir: Optional[Path] = None):
     """
-    fn() -> Agent — factory that creates a fresh sub-agent instance.
+    fn(agent_id) -> Agent — factory that creates a fresh sub-agent instance.
     Called once by agent.py.__init__.
     """
     global _agent_factory, _output_dir
     _agent_factory = fn
-    _output_dir = output_dir or (Path(__file__).parent.parent / "memory" / "agent_output")
+    _output_dir = output_dir or (STATE_DIR / "agent_output")
     _output_dir.mkdir(parents=True, exist_ok=True)
 
 
@@ -65,7 +82,8 @@ def _apply_agent_type(sub, agent_type_name: str):
         if at:
             sub._agent_type_name = at.name
             sub._agent_type_system_prompt = at.system_prompt
-            if at.model:
+            # A managed job and its children use the profile the owner selected.
+            if at.model and not MANAGED:
                 sub._active_model = at.model
                 sub.model = at.model
             if at.max_turns is not None:
@@ -92,8 +110,7 @@ def run_agent(description: str, prompt: str, background: bool = False, agent_typ
 
     if not background:
         # ---- Synchronous path ----
-        sub = _agent_factory()
-        sub._agent_id = agent_id
+        sub = _agent_factory(agent_id)
         entry = agent_registry.register(agent_id, task_id=None, description=description)
 
         # Apply agent type (sets system prompt, model, tool restrictions)
@@ -105,9 +122,10 @@ def run_agent(description: str, prompt: str, background: bool = False, agent_typ
         try:
             result = sub.respond(prompt)
         finally:
-            agent_registry.set_status(agent_id, "completed")
             agent_registry.deregister(agent_id)
 
+        if MANAGED and sub.last_exit_reason != "end_turn":
+            return f"[Sub-agent did not complete: {sub.last_exit_reason}] {result}"
         return (
             f"[Sub-agent: {description}]\n"
             f"agent_id: {agent_id}\n"
@@ -115,7 +133,17 @@ def run_agent(description: str, prompt: str, background: bool = False, agent_typ
             f"{result}"
         )
 
-    # ---- Background (async) path ----
+    if MANAGED and not _background_slots.acquire(blocking=False):
+        return "[Busy] Four background agents are already running in this job."
+    try:
+        return _start_background(agent_id, description, prompt, agent_type)
+    except Exception:
+        if MANAGED:
+            _background_slots.release()
+        raise
+
+
+def _start_background(agent_id, description, prompt, agent_type):
     from tools.task_tools import _store
     task_id: Optional[int] = None
     if _store:
@@ -128,42 +156,54 @@ def run_agent(description: str, prompt: str, background: bool = False, agent_typ
     entry = agent_registry.register(agent_id, task_id=task_id, description=description)
 
     def _run_background():
-        sub = _agent_factory()
-        sub._agent_id = agent_id
-
-        # Apply agent type
-        if not _apply_agent_type(sub, agent_type):
-            import tools as _tool_module
-            sub._sub_agent_tools = _filter_tools_for_subagent(list(_tool_module.TOOL_DEFINITIONS))
+        global _background_failed
 
         def _write(msg: str):
             if output_file:
                 with open(output_file, "a", encoding="utf-8") as f:
                     f.write(msg + "\n")
 
-        sub.send_update = _write
         try:
+            sub = _agent_factory(agent_id)
+            if not _apply_agent_type(sub, agent_type):
+                import tools as _tool_module
+                sub._sub_agent_tools = _filter_tools_for_subagent(list(_tool_module.TOOL_DEFINITIONS))
+            sub.send_update = lambda message: _write(sub._history_text(message))
             if _store and task_id is not None:
                 _store.update(task_id, status="in_progress", owner=agent_id)
 
             result = sub.respond(prompt)
 
+            if MANAGED and sub.last_exit_reason != "end_turn":
+                raise RuntimeError("Background agent stopped before completing its task")
+            result = sub._history_text(result)
             _write(f"\n[DONE]\n{result}")
             if _store and task_id is not None:
                 _store.update(task_id, status="completed", owner="", result=result[:200])
             agent_registry.set_status(agent_id, "completed")
         except Exception as e:
-            _write(f"\n[ERROR] {e}")
+            _background_failed = True
+            detail = type(e).__name__ if MANAGED else str(e)
+            _write(f"\n[ERROR] {detail}")
             if _store and task_id is not None:
-                _store.update(task_id, status="failed", result=str(e))
+                _store.update(task_id, status="failed", result=detail)
             agent_registry.set_status(agent_id, "failed")
         finally:
             # Release any tasks still owned by this agent
-            if _store:
-                _store.unassign(agent_id)
+            try:
+                if _store:
+                    _store.unassign(agent_id)
+            finally:
+                if MANAGED:
+                    _background_slots.release()
 
     t = threading.Thread(target=_run_background, daemon=True, name=f"agent-{agent_id}")
-    t.start()
+    if MANAGED:
+        with _threads_lock:
+            t.start()
+            _threads.append(t)
+    else:
+        t.start()
 
     id_str = f"task_id={task_id}, " if task_id is not None else ""
     return (
@@ -181,6 +221,8 @@ def get_agent_output(task_id: int) -> str:
     """Read streaming output from a background agent by task_id."""
     if _output_dir is None:
         return "[Output directory not configured]"
+    if type(task_id) is not int or task_id < 1:
+        return "[Invalid task ID]"
     path = _output_dir / f"{task_id}.txt"
     if not path.exists():
         return f"[No output yet for task {task_id}]"

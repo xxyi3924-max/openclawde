@@ -10,17 +10,20 @@ Triggered when all three gates pass:
   Orient → Gather Signal → Consolidate → Prune
 """
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # No advisory flock on Windows; never start an unlocked dream.
+    fcntl = None
 import json
 import threading
 from datetime import datetime
-from pathlib import Path
+from runtime_paths import MANAGED, STATE_DIR, WORKSPACE
 
-_BASE = Path(__file__).parent
+_BASE = STATE_DIR
 _MEMORY_FILE = _BASE / "MEMORY.md"
 _STATE_FILE = _BASE / "dream_state.json"
 _LOCK_FILE = _BASE / "dream.lock"
-_NOTES_DIR = _BASE.parent / "workspace" / "notes"
+_NOTES_DIR = WORKSPACE / "notes"
 
 
 def _load_state() -> dict:
@@ -72,7 +75,7 @@ class DreamConsolidator:
         self._maybe_trigger()
 
     def _maybe_trigger(self):
-        if not self.config.get("dream_enabled", True):
+        if MANAGED or fcntl is None or not self.config.get("dream_enabled", True):
             return
         if not self._check_time_gate():
             return

@@ -1,5 +1,7 @@
 import threading
 
+from runtime_paths import MANAGED
+
 # Cancellation flag — set when a new user message arrives mid-loop
 _cancel_event = threading.Event()
 
@@ -11,7 +13,8 @@ def cancel():
 
 def reset_cancel():
     """Clear the cancel flag before starting a new loop."""
-    _cancel_event.clear()
+    if not MANAGED:  # A cancelled job may only be resumed in a fresh process.
+        _cancel_event.clear()
 
 
 def is_cancelled() -> bool:

@@ -1,4 +1,6 @@
 import json
+import os
+import tempfile
 from pathlib import Path
 
 
@@ -21,9 +23,15 @@ class ConversationHistory:
                 self.history = []
 
     def save(self):
-        self.path.parent.mkdir(exist_ok=True)
-        with open(self.path, "w") as f:
-            json.dump(self.history[-self.max_history:], f, indent=2, default=str)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # Publish a complete JSON file even if the worker is stopped during a save.
+        tmp = tempfile.NamedTemporaryFile(dir=self.path.parent, mode="w", encoding="utf-8", delete=False)
+        try:
+            with tmp:
+                json.dump(self.history[-self.max_history:], tmp, indent=2, default=str)
+            os.replace(tmp.name, self.path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
 
     def clear(self):
         self.history = []
@@ -56,6 +64,8 @@ class ConversationHistory:
         to_summarize = self.history[:-keep_recent]
         kept = self.history[-keep_recent:]
         summary_text = summarize_fn(to_summarize)
+        if not isinstance(summary_text, str) or not summary_text.strip():
+            raise ValueError("Empty summary; original history retained")
         summary_msg = {
             "role": "user",
             "content": (

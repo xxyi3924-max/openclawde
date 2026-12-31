@@ -2,13 +2,16 @@ import json
 from datetime import datetime
 from pathlib import Path
 
+from model_profiles import usage_counts
+
 
 def log_tokens(token_log_path: Path, iteration: int, label: str, usage, messages: list):
     """Log a detailed token breakdown entry to token_usage.jsonl."""
-    input_tok = getattr(usage, "input_tokens", 0) or 0
-    output_tok = getattr(usage, "output_tokens", 0) or 0
-    cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0
-    cache_write = getattr(usage, "cache_creation_input_tokens", 0) or 0
+    counts = usage_counts(usage)
+    input_tok = counts["input"] or 0
+    output_tok = counts["output"] or 0
+    cache_read = counts["cache_read"] or 0
+    cache_write = counts["cache_write"] or 0
 
     history_chars = sum(
         len(str(m.get("content", ""))) for m in messages
@@ -33,7 +36,7 @@ def log_tokens(token_log_path: Path, iteration: int, label: str, usage, messages
         "output": output_tok,
         "cache_read": cache_read,
         "cache_write": cache_write,
-        "billable_input": input_tok - cache_read + cache_write,
+        "reported_total": counts["total"],
         "context_breakdown": {
             "history_chars": history_chars,
             "tool_result_chars": tool_result_chars,

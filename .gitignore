@@ -25,3 +25,7 @@ bot.pid
 
 # macOS
 .DS_Store
+
+# Managed local job state (contains private inputs, outputs and transcripts)
+.openclawde/
+.pytest_cache/

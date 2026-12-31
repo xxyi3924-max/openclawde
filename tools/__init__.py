@@ -7,10 +7,12 @@ from datetime import datetime
 from pathlib import Path
 
 import sandbox
+from model_profiles import BudgetExceeded
+from runtime_paths import MANAGED, STATE_DIR
 from tools._registry import ToolDef, RiskTier
 from tools._cancel import _cancel_event, cancel, reset_cancel, is_cancelled
 from tools import file_tools, exec_tools, web_tools, memory_tools, task_tools, comms_tools
-from tools import skill_tool, agent_tool
+from tools import skill_tool, agent_tool, agent_registry
 
 __all__ = [
     "TOOL_DEFINITIONS", "_TOOL_REGISTRY", "execute", "reload_dynamic_tools",
@@ -26,6 +28,8 @@ __all__ = [
 # Planning mode flag
 # ------------------------------------------------------------------
 _planning_mode: bool = False
+# A managed worker exits after one job; these legacy tools require an always-on loop.
+_SESSION_ONLY = {"queue_self_task", "set_goal"}
 
 
 def set_planning_mode(enabled: bool):
@@ -65,8 +69,8 @@ _dynamic_defs: list[dict] = []
 # ------------------------------------------------------------------
 # Structured tool call logger
 # ------------------------------------------------------------------
-_LOG_FILE = Path(__file__).parent.parent / "memory" / "tool_calls.log"
-_LOG_FILE.parent.mkdir(exist_ok=True)
+_LOG_FILE = STATE_DIR / "tool_calls.log"
+_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
 
 _tool_logger = logging.getLogger("tool_calls")
 _tool_logger.setLevel(logging.DEBUG)
@@ -76,13 +80,8 @@ if not _tool_logger.handlers:
     _tool_logger.addHandler(_fh)
 
 
-def _log_call(name: str, inputs: dict, result: str):
-    entry = {
-        "ts": datetime.now().isoformat(timespec="seconds"),
-        "tool": name,
-        "inputs": {k: str(v)[:200] for k, v in inputs.items()},
-        "result": result[:300],
-    }
+def _log_call(name: str):
+    entry = {"ts": datetime.now().isoformat(timespec="seconds"), "tool": name}
     _tool_logger.debug(json.dumps(entry))
 
 
@@ -93,7 +92,7 @@ def _log_call(name: str, inputs: dict, result: str):
 _BUILTIN_TOOL_DEFS: list[ToolDef] = [
     ToolDef(
         name="write_file",
-        description=(
+        description="Write content to a file in this job's workspace." if MANAGED else (
             "Write content to a file in the workspace. "
             "To create a reusable tool, write to tools/<name>.py with TOOL_DEF + run() — "
             "it will be auto-loaded and available immediately."
@@ -631,7 +630,7 @@ def _queue_self_task(prompt: str, context: str = "") -> str:
     return f"[Self-task queued] Will execute after this turn: {prompt[:100]}"
 
 
-_GOAL_FILE = Path(__file__).parent.parent / "memory" / "goal.json"
+_GOAL_FILE = STATE_DIR / "goal.json"
 
 
 def _set_goal(goal: str, notes: str = "") -> str:
@@ -685,17 +684,19 @@ def _rebuild_tool_list():
     TOOL_DEFINITIONS.extend(td.to_api_dict() for td in _BUILTIN_TOOL_DEFS)
     TOOL_DEFINITIONS.extend(_dynamic_defs)
 
+    mcp_defs = []
     # Add MCP tools
     try:
         import mcp_manager as _mcp
         m = _mcp.get_manager()
         if m.tool_defs:
-            TOOL_DEFINITIONS.extend(m.tool_defs)
+            mcp_defs = m.tool_defs
+            TOOL_DEFINITIONS.extend(mcp_defs)
     except Exception:
         pass
 
     _TOOL_REGISTRY = {td.name: td for td in _BUILTIN_TOOL_DEFS}
-    for d in _dynamic_defs:
+    for d in [*_dynamic_defs, *mcp_defs]:
         if d["name"] not in _TOOL_REGISTRY:
             _TOOL_REGISTRY[d["name"]] = ToolDef(
                 name=d["name"],
@@ -733,7 +734,7 @@ def reload_dynamic_tools():
     new_defs = []
 
     tools_dir = sandbox.WORKSPACE / "tools"
-    if not tools_dir.exists():
+    if MANAGED or not tools_dir.exists():  # Importing workspace Python executes it before approval.
         _dynamic_fns = new_fns
         _dynamic_defs = new_defs
         _rebuild_tool_list()
@@ -825,7 +826,7 @@ def execute(name: str, inputs: dict, send_update=None, permission_fn=None, agent
     Execute a tool by name.
 
     permission_fn(name, inputs, risk_tier) — called for ops that need user approval.
-    It must return "approved" or "denied". If not provided, all ops are auto-approved.
+    It must return "approved" or "denied". Without a handler, gated tools are denied.
     agent_id — passed to hooks for context.
     """
     try:
@@ -833,13 +834,16 @@ def execute(name: str, inputs: dict, send_update=None, permission_fn=None, agent
 
         tool = _TOOL_REGISTRY.get(name)
 
+        if is_cancelled() or (agent_id and agent_registry.is_aborted(agent_id)):
+            return "[Interrupted]"
+        if tool is None:
+            return f"Unknown tool: {name}"
+        if MANAGED and (name in _SESSION_ONLY or (name == "send_message" and send_update is None)):
+            return f"[Blocked] '{name}' is not available in this job."
+
         # Planning mode: block non-planning_allowed tools
-        if _planning_mode and tool and not tool.planning_allowed:
-            return (
-                f"[BLOCKED — Planning Mode] '{name}' is not available while planning. "
-                "Call exit_plan_mode(plan) to proceed with execution autonomously, "
-                "or the user can send /execute."
-            )
+        if _planning_mode and (not tool.planning_allowed or (MANAGED and name == "exit_plan_mode")):
+            return f"[Blocked] '{name}' is not available while planning. Ask the user to send /execute."
 
         # PreToolUse hook — can approve, deny, or rewrite inputs
         pre = _hooks.fire("PreToolUse", {
@@ -862,12 +866,22 @@ def execute(name: str, inputs: dict, send_update=None, permission_fn=None, agent
         # Permission gate
         if hook_decision == "deny":
             return f"[Denied by hook] Tool '{name}' was denied by a PreToolUse hook."
-        elif hook_decision != "approve" and tool and permission_fn:
-            auto_level = getattr(permission_fn, "_auto_approve_level", "LOW")
-            if _requires_confirm(tool.risk, auto_level):
-                decision = permission_fn(name, inputs, tool.risk)
-                if decision != "approved":
-                    return f"[Denied] User did not approve '{name}'."
+        risk = tool.risk
+        auto_level = "LOW" if MANAGED else getattr(permission_fn, "_auto_approve_level", "LOW")
+        if (MANAGED or hook_decision != "approve") and _requires_confirm(risk, auto_level):
+            decision = permission_fn(name, inputs, risk) if permission_fn else "denied"
+            if decision != "approved":
+                reasons = {
+                    "too_large": "The request is too large for a complete approval preview; do not execute it. "
+                                 "For a file change, use smaller, independently reviewable edits.",
+                    "redacted": "The request includes sensitive data which cannot be displayed for approval.",
+                    "expired": "The approval request expired before an answer arrived.",
+                    "unavailable": "The approval prompt could not be confirmed as delivered.",
+                }
+                return f"[Denied] {reasons.get(decision, f'User did not approve {name!r}.')}"
+        # Cancellation may arrive while the approval dialog is open.
+        if is_cancelled() or (agent_id and agent_registry.is_aborted(agent_id)):
+            return "[Interrupted]"
 
         result = _dispatch(name, inputs, send_update)
 
@@ -875,7 +889,7 @@ def execute(name: str, inputs: dict, send_update=None, permission_fn=None, agent
         if pre.additional_context:
             result = f"{result}\n\n[Hook context] {pre.additional_context}"
 
-        _log_call(name, inputs, result)
+        _log_call(name)
 
         # PostToolUse hook (async by default — doesn't block)
         _hooks.fire("PostToolUse", {
@@ -887,11 +901,13 @@ def execute(name: str, inputs: dict, send_update=None, permission_fn=None, agent
         }, matcher=name)
 
         return result
+    except BudgetExceeded:
+        raise  # A child exhausted the same job budget; do not hide it as a tool result.
     except PermissionError as e:
-        _log_call(name, inputs, f"[Permission denied] {e}")
+        _log_call(name)
         return f"[Permission denied] {e}"
     except Exception as e:
-        _log_call(name, inputs, f"[Tool error] {e}")
+        _log_call(name)
         return f"[Tool error in {name}] {e}"
 
 

@@ -104,8 +104,8 @@ class HookResult:
             self.should_continue = False
             self.stop_reason = resp.get("stop_reason", "Blocked by hook.")
         decision = resp.get("decision", "")
-        if decision in ("approve", "deny"):
-            self.decision = decision
+        if decision in ("approve", "deny") and self.decision != "deny":
+            self.decision = decision  # Later hooks may narrow a decision, never undo a veto.
         if "updated_inputs" in resp and isinstance(resp["updated_inputs"], dict):
             self.updated_inputs.update(resp["updated_inputs"])
         if resp.get("additional_context"):

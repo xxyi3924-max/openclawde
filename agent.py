@@ -3,9 +3,9 @@ import json
 import re
 import threading
 import time
+import uuid
 from dataclasses import dataclass, replace as _dc_replace
 from datetime import datetime
-from pathlib import Path
 from typing import Optional
 
 from anthropic import Anthropic
@@ -16,21 +16,25 @@ import sandbox
 import tools as tool_module
 import agents as agent_types_module
 import hooks as hooks_module
-from coordinator import get_coordinator_system_prompt, is_coordinator_mode
+from coordinator import COORDINATOR_TOOL_ALLOWLIST, get_coordinator_system_prompt, is_coordinator_mode
 from memory.token_log import log_tokens
 from memory.dream import DreamConsolidator
 from session import Session
+from model_profiles import BudgetExceeded, RunBudget, resolve_profile, responses_kwargs, usage_counts
+from runtime_paths import MANAGED, STATE_DIR
 from thinking import get_thinking_kwargs, extract_thinking, should_strip_thinking_from_history
 from provider_adapters import AnthropicAdapter, OpenAIAdapter
 from tools import agent_registry
 
-MEMORY_DIR = Path(__file__).parent / "memory"
-MEMORY_DIR.mkdir(exist_ok=True)
+MEMORY_DIR = STATE_DIR
+MEMORY_DIR.mkdir(parents=True, exist_ok=True)
 TOKEN_LOG = MEMORY_DIR / "token_usage.jsonl"
 RUN_LOG = MEMORY_DIR / "run.log"
 
 
 def _log(msg: str):
+    if MANAGED:  # Job events are allowlisted; never persist raw diagnostics or model text here.
+        return
     ts = datetime.now().strftime("%H:%M:%S")
     line = f"[{ts}] {msg}"
     print(line)
@@ -152,29 +156,33 @@ Rules:
 
 
 class Agent:
-    def __init__(self, config: dict, send_update=None):
-        self.config = config
+    def __init__(self, config: dict, send_update=None, *, agent_id=None, task_store=None, budget=None):
+        self.config = config = resolve_profile(config)
+        self._agent_id = agent_id
+        self.budget = budget if budget is not None else RunBudget.from_config(config)
+        self._permission_handler = None
+        self._event_handler = None
+        self._progress_update = None  # explicit owner-facing tool only; never an adapter stream
+        self._take_steering = None
+        self.last_exit_reason = None
         self.send_update = send_update
         self.provider = config.get("provider", "anthropic")
         self.model = config.get("model", "claude-sonnet-4-6")
 
         # Session holds history, token tracker, and task store as one unit.
         # Rebuild this object on /clear to get a fresh session ID + clean state.
-        self.session = Session.new(config)
-        self._apply_persisted_grants()
+        history_file = STATE_DIR / "agents" / f"{uuid.uuid4().hex}.json" if agent_id else None
+        self.session = Session.new(config, history_file=history_file, task_store=task_store)
+        if not MANAGED and not agent_id:
+            self._apply_persisted_grants()
 
         # Phase 2: set by main.py — Telegram handler and callback queue for permission prompts
         self._tg = None
         self._callback_queue = None
         self._current_chat_id: int = 0
 
-        # Multi-agent: set when this Agent is running as a sub-agent/worker
-        self._agent_id: str | None = None
         # When set, overrides TOOL_DEFINITIONS for this agent instance
         self._sub_agent_tools: list[dict] | None = None
-
-        # Autonomous mode: skip all permission confirmation, auto-approve everything
-        self._autonomous = config.get("autonomous", False)
 
         # Agent type (set when spawned as explore/plan/verify/worker)
         self._agent_type_name: str | None = None
@@ -189,6 +197,7 @@ class Agent:
         # Fallback model state
         self._active_model = self.model
         self._using_fallback = False
+        self._has_checkpoint = False
         self._recovery_timer: threading.Timer | None = None
 
         if self.provider == "anthropic":
@@ -202,7 +211,7 @@ class Agent:
         else:
             api_key = config.get("openai_api_key") or None
             self._base_url = config.get("openai_base_url", "")
-            self.client = OpenAI(api_key=api_key, base_url=self._base_url or None) if api_key else OpenAI()
+            self.client = OpenAI(api_key=api_key, base_url=self._base_url or None)
 
         # Phase 6: autoDream memory consolidation (needs self.client)
         self.dream = DreamConsolidator(config, self.client)
@@ -210,16 +219,17 @@ class Agent:
         # Wire sub-agent factory (skills + agent tool need a way to spawn fresh agents)
         from tools.skill_tool import set_skill_runner
         from tools.agent_tool import set_agent_factory
-        set_agent_factory(lambda: Agent(self.config), output_dir=None)
-        set_skill_runner(lambda prompt: Agent(self.config).respond(prompt))
+        if agent_id is None:
+            set_agent_factory(self._new_child)
+            set_skill_runner(self._run_forked_skill)
 
-        # Load MCP servers (no-op if mcp package not installed or no mcp.json)
-        try:
-            from mcp_manager import load_mcp
-            load_mcp()
-            tool_module.reload_dynamic_tools()  # rebuild TOOL_DEFINITIONS to include MCP tools
-        except Exception as e:
-            _log(f"[MCP] Skipped: {e}")
+            # Connect trusted, operator-configured MCP servers once per worker.
+            try:
+                from mcp_manager import load_mcp
+                load_mcp()
+                tool_module.reload_dynamic_tools()
+            except Exception as e:
+                _log(f"[MCP] Skipped: {e}")
 
         _log(f"[Agent] session={self.session.session_id[:8]} loaded {len(self.history)} history entries")
 
@@ -243,16 +253,83 @@ class Agent:
     # History helpers
     # ------------------------------------------------------------------
 
+    def _new_child(self, agent_id):
+        child = Agent(self.config, agent_id=agent_id, task_store=self.task_store, budget=self.budget)
+        child._permission_handler = self._make_permission_fn(self._current_chat_id)
+        child._event_handler = self._event_handler
+        child._sub_agent_tools = tool_module.filter_tools_for_agent()
+        return child
+
+    def _run_forked_skill(self, prompt, allowed_tools):
+        child = self._new_child(agent_registry.new_agent_id())
+        if MANAGED and allowed_tools:
+            child._sub_agent_tools = [t for t in child._sub_agent_tools if t["name"] in allowed_tools]
+        result = child.respond(prompt)
+        if MANAGED and child.last_exit_reason != "end_turn":
+            return f"[Skill did not complete: {child.last_exit_reason}] {result}"
+        return result
+
+    def _interrupted(self):
+        return tool_module.is_cancelled() or (self._agent_id and agent_registry.is_aborted(self._agent_id))
+
+    def _emit(self, kind, payload):
+        if self._event_handler:
+            self._event_handler(kind, payload)
+
+    def _include_updates(self, messages):
+        # Called only at a model-input boundary, never between a tool call and result.
+        if self._agent_id is not None:
+            for message in agent_registry.drain_messages(self._agent_id):
+                self._has_checkpoint = True
+                messages.append({"role": "user", "content": f"[Message from coordinator]: {message}"})
+        elif self._take_steering is not None:
+            for instruction_id, text in self._take_steering():
+                self._has_checkpoint = True
+                messages.append({"role": "user", "content": text})
+                self._emit("steering", {"id": instruction_id})
+
+    def _history_text(self, text):
+        if MANAGED:
+            from jobs import redact
+            return redact(text, self.config)
+        return text
+
+    def _record_usage(self, usage):
+        counts = usage_counts(usage)
+        self._emit("usage", {
+            f"{key}_tokens": counts[key] for key in ("input", "output", "total") if counts[key] is not None
+        })
+        if self._agent_id and usage is not None:
+            agent_registry.record_tokens(self._agent_id, input_tokens=counts["input"] or 0,
+                                         output_tokens=counts["output"] or 0)
+        self.budget.record_usage(usage)
+
+    def _execute_tool(self, name, inputs, permission_fn):
+        if self._interrupted():
+            return "[Interrupted]"
+        if name not in {tool["name"] for tool in self._get_tool_defs()}:
+            return "[Blocked] Tool not offered to this agent."
+        self.budget.before_tool_call()
+        self._has_checkpoint = True  # even a failed tool can have partially acted
+        self._emit("tool", {"name": name})
+        if self._agent_id:
+            agent_registry.record_tool(self._agent_id, name)
+        update = self._progress_update if MANAGED and self._agent_id is None and name == "send_message" else self.send_update
+        return self._cap_tool_result(str(tool_module.execute(
+            name, inputs, update, permission_fn, self._agent_id or ""
+        )))
+
     def _apply_persisted_grants(self):
         for msg in self.history.history:
             content = msg.get("content", "")
-            if isinstance(content, str):
+            if msg.get("role") == "user" and isinstance(content, str):
                 m = re.search(r"you may access ([^\.\n,]+)", content, re.IGNORECASE)
                 if m:
                     sandbox.grant_access(m.group(1).strip())
 
     def clear_history(self):
-        self.session = Session.new(self.config)
+        self.history.clear()
+        self.session = Session.new(self.config, history_file=self.history.path, task_store=self.task_store)
         _log(f"[Agent] /clear — new session={self.session.session_id[:8]}")
 
     # ------------------------------------------------------------------
@@ -261,8 +338,14 @@ class Agent:
 
     def respond(self, user_message: str) -> str:
         m = re.search(r"you may access ([^\.\n,]+)", user_message, re.IGNORECASE)
-        if m:
+        if m and not MANAGED and self._agent_id is None:
             sandbox.grant_access(m.group(1).strip())
+
+        self.last_exit_reason = "blocked"
+        self._has_checkpoint = False
+        if self._interrupted():
+            self.last_exit_reason = "interrupted"
+            return "Interrupted."
 
         # Safety gate 1: session wall-clock timeout (default 6h for autonomous phone use).
         # Claude Code's bridge uses 24h; 6h is tighter for unattended Telegram sessions.
@@ -285,7 +368,7 @@ class Agent:
                 "Send /compact to summarise history, or /clear to start fresh."
             )
 
-        self.history.append({"role": "user", "content": user_message})
+        self.history.append({"role": "user", "content": self._history_text(user_message)})
 
         # Build permission_fn for this turn (requires chat_id from respond() caller)
         _permission_fn = self._make_permission_fn(getattr(self, "_current_chat_id", 0))
@@ -303,15 +386,22 @@ class Agent:
                 else:
                     raw = self._openai_loop(_permission_fn)
                 break
+            except BudgetExceeded:
+                raise
             except (OpenAIRateLimitError, anthropic_module.RateLimitError) as e:
-                raw = self._handle_rate_limit(str(e))
+                raw = self._handle_rate_limit(_permission_fn)
                 _log(f"[Rate limit] {e}")
                 break
             except (anthropic_module.APIConnectionError, anthropic_module.APITimeoutError) as e:
+                if MANAGED and self._has_checkpoint:
+                    raw = self._interrupted_provider("Provider connection failed")
+                    break
                 if attempt < max_retries - 1:
                     wait = min(2 ** attempt, 16)
                     _log(f"[Connection error] attempt {attempt+1}/{max_retries}, retrying in {wait}s: {e}")
-                    time.sleep(wait)
+                    if tool_module._cancel_event.wait(wait) or self._interrupted():
+                        raw = ("Interrupted.", "interrupted")
+                        break
                     continue
                 _log(f"[Agent error] {e}")
                 raw = (f"Connection error after {max_retries} attempts — network may be unstable.", "error")
@@ -327,20 +417,27 @@ class Agent:
                         "error",
                     )
                 else:
-                    raw = (f"Error: {e}", "error")
+                    if MANAGED and self._has_checkpoint:
+                        raw = self._interrupted_provider("Provider request failed")
+                    else:
+                        raw = ("Provider request failed." if MANAGED else f"Error: {e}", "error")
                 break
 
+        if self._interrupted():
+            raw = ("Interrupted.", "interrupted")
         response, exit_reason = raw
+        self.last_exit_reason = exit_reason
 
         # Agent embedded [[CONTINUE]] in its reply (multi-step continuation)
-        if CONTINUE_TOKEN in response:
+        if CONTINUE_TOKEN in response and exit_reason == "end_turn":
             response = response.replace(CONTINUE_TOKEN, "").strip()
-            tool_module._continuation = (
-                "Continue the task from where you left off. "
-                "Check workspace/ files to see what was already done and pick up from the next step."
-            )
+            if self._agent_id is None:
+                tool_module._continuation = (
+                    "Continue the task from where you left off. "
+                    "Check workspace/ files to see what was already done and pick up from the next step."
+                )
         # Loop hit its turn limit — set continuation for automatic resume
-        elif exit_reason == "max_turns":
+        elif exit_reason == "max_turns" and self._agent_id is None:
             tool_module._continuation = (
                 "You hit the iteration limit mid-task. Check workspace/ files to see what was "
                 "already completed, then continue from where you left off. Do not redo finished work."
@@ -349,7 +446,7 @@ class Agent:
         if response.strip() == SILENT_TOKEN:
             response = ""
 
-        self.history.append({"role": "assistant", "content": response})
+        self.history.append({"role": "assistant", "content": self._history_text(response)})
         self.history.save()
         return response
 
@@ -357,24 +454,43 @@ class Agent:
     # Rate limit handling
     # ------------------------------------------------------------------
 
-    def _handle_rate_limit(self, error_detail: str) -> tuple[str, str]:
+    @staticmethod
+    def _interrupted_provider(reason):
+        return (f"{reason} after a tool or instruction checkpoint. Previous actions may "
+                "already have taken effect. Nothing was replayed; use /resume to review "
+                "before starting a follow-up.", "limited")
+
+    def _handle_rate_limit(self, permission_fn) -> tuple[str, str]:
+        if MANAGED:
+            if self._has_checkpoint:
+                return self._interrupted_provider("Rate limited by the selected provider")
+            if not self.config.get("fallback_model") or self.config["fallback_model"] == self._active_model:
+                return ("Rate limited by the selected provider.", "error")
         fallback_model = self.config.get("fallback_model", "gpt-4o-mini")
         cooldown = self.config.get("fallback_cooldown_seconds", 60)
 
         if not self._using_fallback:
             self._switch_to_fallback(fallback_model, cooldown)
-            notice = f"Rate limit hit on {self.model}. Switched to {fallback_model} for now — will retry primary in {cooldown}s."
+            notice = (f"Rate limit hit on {self.model}. Switched to {fallback_model} for this job."
+                      if MANAGED else
+                      f"Rate limit hit on {self.model}. Switched to {fallback_model} for now — will retry primary in {cooldown}s.")
             _log(f"[Fallback] {notice}")
             try:
                 if self.provider == "anthropic":
-                    return self._anthropic_loop()
+                    return self._anthropic_loop(permission_fn)
                 elif self.provider == "minimax":
-                    return self._openai_loop()
+                    return self._openai_loop(permission_fn)
                 elif self.config.get("use_responses_api"):
-                    return self._openai_responses_loop()
+                    return self._openai_responses_loop(permission_fn)
                 else:
-                    return self._openai_loop()
+                    return self._openai_loop(permission_fn)
+            except BudgetExceeded:
+                raise
             except Exception as e:
+                if MANAGED:
+                    if self._has_checkpoint:
+                        return self._interrupted_provider("Fallback provider failed")
+                    return ("The fallback model also failed.", "error")
                 return (f"{notice}\n(Fallback also failed: {e})", "error")
         else:
             return (f"Still rate limited on primary. Using {self._active_model}. Primary retries in {cooldown}s.", "error")
@@ -382,6 +498,9 @@ class Agent:
     def _switch_to_fallback(self, fallback_model: str, cooldown: int):
         self._active_model = fallback_model
         self._using_fallback = True
+        # A one-job worker must not change model again midway through a tool exchange.
+        if MANAGED:
+            return
         if self._recovery_timer:
             self._recovery_timer.cancel()
         self._recovery_timer = threading.Timer(cooldown, self._recover_primary)
@@ -398,74 +517,50 @@ class Agent:
     # Anthropic autonomous loop
     # ------------------------------------------------------------------
 
-    def _build_cached_system(self) -> list[dict]:
-        # Priority: agent type > coordinator mode > default
+    def _build_system_text(self) -> str:
+        """Shared operator/role context; provider adapters add their own framing."""
         if self._agent_type_system_prompt:
             base = self._agent_type_system_prompt
-        elif is_coordinator_mode():
-            base = get_coordinator_system_prompt()
+        elif is_coordinator_mode() and (not MANAGED or (self._agent_id is None and not tool_module._planning_mode)):
+            base = get_coordinator_system_prompt(managed=MANAGED)
+        elif MANAGED:
+            base = (
+                "You are an AI assistant helping the owner with a task in a private workspace. "
+                "Use grep_files to locate relevant lines, read_file to inspect them, edit_file "
+                "for targeted changes, and write_file for new files. Verify meaningful changes "
+                "before reporting completion. Preserve existing work and use local notes when useful."
+            )
         else:
             base = SYSTEM_PROMPT
 
         parts = [base]
-
-        if tool_module._planning_mode:
+        if MANAGED:
             parts.append(
-                "\n## PLANNING MODE ACTIVE\n"
-                "You are in read-only planning mode. Write/execute tools are not available.\n"
-                "Your job: research the task using read tools, then present a clear step-by-step plan as text.\n"
-                "Do NOT attempt to execute anything. End with: 'Send /execute when ready to proceed.'"
+                "This is one owner-scoped job, not an unattended session. Only use the tools "
+                "offered in this turn. A pending approval pauses the operation; a denial is "
+                "final for that request. Never request privileges on the owner's behalf. "
+                "Return your outcome to the owner. You cannot schedule automatic follow-ups. "
+                "Use paths relative to this job's workspace (inputs/, outputs/). "
+                "Batch only independent tool calls; do not run edits to the same file in parallel."
             )
 
-        from memory import load_context
-        context = load_context(task_store=self.task_store)
-        if context:
-            parts.append(f"\n## Persistent memory from previous sessions\n{context}")
-
-        return [{"type": "text", "text": "\n".join(parts), "cache_control": {"type": "ephemeral"}}]
-
-    def _build_cached_tools(self) -> list[dict]:
-        # Sub-agent tool override (set by agent_tool.py to restrict what workers can do)
-        if self._sub_agent_tools is not None:
-            tools = list(self._sub_agent_tools)
-        elif tool_module._planning_mode:
-            # In planning mode only expose tools where planning_allowed=True
-            tools = [
-                td.to_api_dict()
-                for td in tool_module._BUILTIN_TOOL_DEFS
-                if td.planning_allowed
-            ]
-        else:
-            tools = list(tool_module.TOOL_DEFINITIONS)
-
-        if not tools:
-            return tools
-        last = dict(tools[-1])
-        last["cache_control"] = {"type": "ephemeral"}
-        return tools[:-1] + [last]
-
-    def _build_system_text(self) -> str:
-        """Plain-text version of _build_cached_system() for OpenAI-format loops.
-
-        Produces the same content as _build_cached_system() (agent type, coordinator,
-        planning mode, persistent memory) but as a single string — no cache_control
-        markers, compatible with OpenAI's role:system message format.
-        """
-        if self._agent_type_system_prompt:
-            base = self._agent_type_system_prompt
-        elif is_coordinator_mode():
-            base = get_coordinator_system_prompt()
-        else:
-            base = SYSTEM_PROMPT
-
-        parts = [base]
+        if MANAGED and self._agent_id is None and self._progress_update is not None:
+            parts.append(
+                "For substantial jobs, use send_message for brief, meaningful milestones: "
+                "what actually happened, a real blocker, or an important change. Do not "
+                "stream your private reasoning, credentials, raw source, or every tool call. "
+                "Keep each update under 600 characters. The owner receives only this job's updates; "
+                "your final answer is still required. For quick requests, skip updates."
+            )
 
         if tool_module._planning_mode:
             parts.append(
                 "\n## PLANNING MODE ACTIVE\n"
                 "You are in read-only planning mode. Write/execute tools are not available.\n"
                 "Your job: research the task using read tools, then present a clear step-by-step plan as text.\n"
-                "Do NOT attempt to execute anything. End with: 'Send /execute when ready to proceed.'"
+                "Do NOT attempt to execute anything. " +
+                ("Explain that /execute changes future jobs; /follow ID PROMPT starts a new "
+                 "job using this plan as reference." if MANAGED else "End with: 'Send /execute when ready to proceed.'")
             )
 
         from memory import load_context
@@ -481,11 +576,27 @@ class Agent:
         Adapters call build_tools() on these to add cache_control (Anthropic)
         or wrap in the "function" schema (OpenAI).
         """
-        if self._sub_agent_tools is not None:
-            return list(self._sub_agent_tools)
-        elif tool_module._planning_mode:
-            return [td.to_api_dict() for td in tool_module._BUILTIN_TOOL_DEFS if td.planning_allowed]
-        return list(tool_module.TOOL_DEFINITIONS)
+        if self.config.get("capabilities", {}).get("tools") is False:
+            return []
+        tools = self._sub_agent_tools if self._sub_agent_tools is not None else tool_module.TOOL_DEFINITIONS
+        if tool_module._planning_mode:
+            allowed = {td.name for td in tool_module._BUILTIN_TOOL_DEFS if td.planning_allowed}
+            tools = [t for t in tools if t["name"] in allowed]
+        if self._agent_id is not None:
+            tools = [t for t in tools if t["name"] not in tool_module._COORDINATOR_ONLY | {"invoke_skill"}]
+        elif MANAGED and is_coordinator_mode() and not tool_module._planning_mode:
+            tools = [t for t in tools if t["name"] in COORDINATOR_TOOL_ALLOWLIST]
+        if MANAGED:
+            unavailable = set(tool_module._SESSION_ONLY)
+            if self._agent_id is None:
+                if self._progress_update is None:
+                    unavailable.add("send_message")
+            elif self.send_update is None:
+                unavailable.add("send_message")
+            if tool_module._planning_mode:
+                unavailable.add("exit_plan_mode")
+            tools = [t for t in tools if t["name"] not in unavailable]
+        return list(tools)
 
     def _agent_loop(self, adapter, permission_fn=None) -> tuple[str, str]:
         """Unified agentic loop — provider-agnostic.
@@ -511,7 +622,7 @@ class Agent:
         state = TurnState()
 
         while max_turns is None or state.turn_count < max_turns:
-            if tool_module.is_cancelled():
+            if self._interrupted():
                 return ("Interrupted.", "interrupted")
 
             # Context sliding: keep in-loop messages bounded.
@@ -532,7 +643,11 @@ class Agent:
             messages = adapter.prune_messages(messages)
 
             try:
+                self.budget.before_model_call()
+                self._include_updates(messages)
                 parsed = adapter.call(self.client, self._active_model, system, tools, messages)
+            except BudgetExceeded:
+                raise
             except Exception as e:
                 err = str(e)
                 status = getattr(e, "status_code", 0)
@@ -548,26 +663,30 @@ class Agent:
                     keep_recent = self.config.get("compaction_keep_recent", 10)
                     summary = self.history.compact(self._summarize_history, keep_recent)
                     if summary:
-                        messages = adapter.build_messages_from_history(
+                        prefix = adapter.build_messages_from_history(
                             self.history.history, ctx, self._build_system_text()
                         )
-                        initial_msg_count = len(messages)
+                        messages = prefix + messages[initial_msg_count:]
+                        initial_msg_count = len(prefix)
+                        if self._interrupted():
+                            return ("Interrupted.", "interrupted")
+                        self.budget.before_model_call()
+                        self._include_updates(messages)
                         parsed = adapter.call(self.client, self._active_model, system, tools, messages)
                     else:
                         raise
                 else:
                     raise
 
+            self._record_usage(parsed.usage)
+            if self._interrupted():
+                return ("Interrupted.", "interrupted")
             log_tokens(TOKEN_LOG, state.turn_count, parsed.stop_reason, parsed.usage, messages)
             self.token_tracker.update(parsed.usage)
-
-            if self._agent_id and parsed.usage:
-                inp = getattr(parsed.usage, "input_tokens", None) or getattr(parsed.usage, "prompt_tokens", 0) or 0
-                out = getattr(parsed.usage, "output_tokens", None) or getattr(parsed.usage, "completion_tokens", 0) or 0
-                agent_registry.record_tokens(self._agent_id, input_tokens=inp, output_tokens=out)
-
-            if parsed.thinking:
-                _log(f"[Thinking] {parsed.thinking[:120]}...")
+            if parsed.stop_reason == "limited":
+                return self._partial_response(parsed.text)
+            if parsed.stop_reason == "error":
+                return ("The provider could not complete this response.", "error")
 
             if self.token_tracker.should_warn(self._active_model):
                 self.token_tracker._warned = True
@@ -587,10 +706,13 @@ class Agent:
                     if summary:
                         _log(f"[Compact] Done. Summary: {len(summary)} chars.")
                         self.token_tracker.reset()
-                        messages = adapter.build_messages_from_history(
+                        prefix = adapter.build_messages_from_history(
                             self.history.history, ctx, self._build_system_text()
                         )
-                        initial_msg_count = len(messages)
+                        messages = prefix + messages[initial_msg_count:]
+                        initial_msg_count = len(prefix)
+                except BudgetExceeded:
+                    raise
                 except Exception as e:
                     self.query_source = _prev_source
                     _log(f"[Compact] Failed: {e}")
@@ -605,21 +727,15 @@ class Agent:
                 return (f"Unexpected stop reason: {parsed.stop_reason}", "error")
 
             new_turn = state.turn_count + 1
-            _aid = self._agent_id or ""
             _max_str = "∞" if max_turns is None else max_turns
 
-            def _exec_call(tc, _permission_fn=permission_fn, _aid=_aid):
-                _log(f"[Tool {new_turn}/{_max_str}|{self.query_source}] {tc.name}({json.dumps(tc.inputs)[:120]})")
-                result = self._cap_tool_result(
-                    str(tool_module.execute(tc.name, tc.inputs, self.send_update, _permission_fn, _aid))
-                )
-                _log(f"[Result] {result[:200]}")
-                if self._agent_id:
-                    agent_registry.record_tool(self._agent_id, tc.name)
+            def _exec_call(tc):
+                _log(f"[Tool {new_turn}/{_max_str}|{self.query_source}] {tc.name}")
+                result = self._execute_tool(tc.name, tc.inputs, permission_fn)
                 return tc.id, result
 
             if len(parsed.tool_calls) > 1:
-                with concurrent.futures.ThreadPoolExecutor() as executor:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4 if MANAGED else None) as executor:
                     futures = {executor.submit(_exec_call, tc): tc for tc in parsed.tool_calls}
                     results_map = {tc_id: res for future in futures for tc_id, res in [future.result()]}
             else:
@@ -630,13 +746,14 @@ class Agent:
             tool_result_msgs = adapter.make_tool_result_messages(parsed.tool_calls, results_map)
 
             nudges = []
-            if len(parsed.tool_calls) == 1:
+            if not MANAGED and len(parsed.tool_calls) == 1:
                 nudges.append("[SYSTEM] You called 1 tool. What else could you call in parallel right now? Aim for 3+ tools per iteration.")
             remaining = None if max_turns is None else max_turns - new_turn
             if remaining is not None and remaining <= 10:
                 nudges.append(
-                    f"[SYSTEM] {new_turn}/{max_turns} iterations used, {remaining} remaining. "
-                    f"Batch all remaining tool calls — no single-tool responses."
+                    f"[SYSTEM] {new_turn}/{max_turns} iterations used, {remaining} remaining. " +
+                    ("Prioritize essential remaining steps." if MANAGED else
+                     "Batch all remaining tool calls — no single-tool responses.")
                 )
             if nudges:
                 tool_result_msgs = adapter.inject_nudge(tool_result_msgs, "\n".join(nudges))
@@ -645,11 +762,6 @@ class Agent:
 
             if self._agent_id and agent_registry.is_aborted(self._agent_id):
                 return ("[Agent stopped by coordinator.]", "aborted")
-            if self._agent_id:
-                for coord_msg in agent_registry.drain_messages(self._agent_id):
-                    _log(f"[Agent] Received coordinator message: {coord_msg[:80]}")
-                    messages.append({"role": "user", "content": f"[Message from coordinator]: {coord_msg}"})
-
             call_sig = "|".join(
                 f"{tc.name}:{json.dumps(tc.inputs, sort_keys=True)}" for tc in parsed.tool_calls
             )
@@ -661,7 +773,15 @@ class Agent:
                     "stuck",
                 )
 
-        return ("Still working — hit iteration limit, resuming automatically...", "max_turns")
+        message = "Iteration limit reached. Use /follow to continue." if MANAGED else (
+            "Still working — hit iteration limit, resuming automatically..."
+        )
+        return (message, "max_turns")
+
+    @staticmethod
+    def _partial_response(text):
+        notice = "[Partial response: the provider reached its output limit.]"
+        return (f"{text.strip()}\n\n{notice}" if text.strip() else notice, "limited")
 
     def _cap_tool_result(self, result: str) -> str:
         """Truncate oversized tool results to prevent context explosion.
@@ -676,24 +796,18 @@ class Agent:
         return result
 
     def _make_permission_fn(self, chat_id: int):
-        """
-        Returns a permission_fn closure that asks the user via Telegram inline keyboard.
-        In autonomous mode, always approves without asking.
-        """
-        # Autonomous mode or sub-agents always auto-approve
-        if self._autonomous or self._agent_id is not None:
-            def _auto(name, inputs, risk):
-                return "approved"
-            _auto._auto_approve_level = "HIGH"
-            return _auto
-
-        auto_level = self.config.get("auto_approve_level", "LOW")
+        """Only the user (or a configured local policy in legacy mode) can approve."""
+        auto_level = "LOW" if MANAGED else self.config.get("auto_approve_level", "LOW")
         tg = getattr(self, "_tg", None)
         callback_queue = getattr(self, "_callback_queue", None)
 
         def permission_fn(name: str, inputs: dict, risk) -> str:
-            if not tg or not callback_queue:
-                return "approved"  # no UI available, auto-approve
+            if self._interrupted():
+                return "denied"
+            if self._permission_handler is not None:
+                return self._permission_handler(name, inputs, risk)
+            if MANAGED or not tg or not callback_queue:
+                return "denied"
 
             # Format a readable summary of the inputs
             try:
@@ -712,7 +826,7 @@ class Agent:
             import queue as _queue
             try:
                 data = callback_queue.get(timeout=120)
-                return "approved" if data.startswith("approve:") else "denied"
+                return "approved" if data == f"approve:{name}" else "denied"
             except _queue.Empty:
                 return "denied"  # timeout = deny
 
@@ -752,7 +866,7 @@ class Agent:
                 "description": t["description"],
                 "parameters": t["input_schema"],
             }
-            for t in self._build_cached_tools()
+            for t in self._get_tool_defs()
         ]
 
         iterations = 0
@@ -762,48 +876,76 @@ class Agent:
             max_turns = self._max_turns or self.config.get("max_iterations", _SUBAGENT_DEFAULT_MAX_TURNS)
 
         while max_turns is None or iterations < max_turns:
-            if tool_module.is_cancelled():
+            if self._interrupted():
                 return ("Interrupted.", "interrupted")
 
+            self.budget.before_model_call()
+            self._include_updates(input_messages)
             resp = self.client.responses.create(
                 model=self._active_model,
-                instructions=SYSTEM_PROMPT,
+                instructions=self._build_system_text(),
                 input=input_messages,
-                tools=responses_tools,
+                **({"tools": responses_tools} if responses_tools else {}),
+                **responses_kwargs(self.config, self._active_model),
             )
+            self._record_usage(getattr(resp, "usage", None))
+            self.token_tracker.update(getattr(resp, "usage", None))
+            if self._interrupted():
+                return ("Interrupted.", "interrupted")
+
+            status = getattr(resp, "status", None)
+            details = getattr(resp, "incomplete_details", None)
+            truncated = status == "incomplete" and getattr(details, "reason", None) == "max_output_tokens"
+            if status != "completed" and not truncated:
+                return ("The provider could not complete this response.", "error")
 
             text_parts = []
             tool_calls = []
             for item in resp.output:
                 if item.type == "message":
                     for block in item.content:
+                        if getattr(block, "type", None) == "refusal":
+                            return (getattr(block, "refusal", "") or "The provider declined.", "blocked")
                         if hasattr(block, "text"):
                             text_parts.append(block.text)
                 elif item.type == "function_call":
                     tool_calls.append(item)
 
+            text = "\n".join(text_parts).strip()
+            if truncated:
+                return self._partial_response(text)
             if not tool_calls:
-                return ("\n".join(text_parts).strip(), "end_turn")
+                return (text, "end_turn")
 
-            iterations += 1
-            for item in resp.output:
-                input_messages.append(item)
-
+            # Validate the whole provider batch before executing any part of it.
+            calls = []
+            ids = set()
             for call in tool_calls:
                 try:
                     inputs = json.loads(call.arguments) if isinstance(call.arguments, str) else call.arguments
-                except Exception:
-                    inputs = {}
-                _log(f"[Tool {iterations}/{'∞' if max_turns is None else max_turns}|{self.query_source}] {call.name}({str(inputs)[:120]})")
-                result = str(tool_module.execute(call.name, inputs, self.send_update, permission_fn))
-                _log(f"[Result] {result[:200]}")
+                except (TypeError, ValueError):
+                    inputs = None
+                if (not isinstance(call.call_id, str) or not call.call_id or call.call_id in ids
+                        or not isinstance(call.name, str) or not call.name or not isinstance(inputs, dict)):
+                    return ("The provider returned a malformed tool call.", "error")
+                ids.add(call.call_id)
+                calls.append((call, inputs))
+
+            iterations += 1
+            input_messages.extend(resp.output)
+            for call, inputs in calls:
+                _log(f"[Tool {iterations}|{self.query_source}] {call.name}")
+                result = self._execute_tool(call.name, inputs, permission_fn)
                 input_messages.append({
                     "type": "function_call_output",
                     "call_id": call.call_id,
                     "output": result,
                 })
 
-        return ("Still working — hit iteration limit, resuming automatically...", "max_turns")
+        message = "Iteration limit reached. Use /follow to continue." if MANAGED else (
+            "Still working — hit iteration limit, resuming automatically..."
+        )
+        return (message, "max_turns")
 
     # ------------------------------------------------------------------
     # Phase 5: Context compaction helpers (stubs — activated in Phase 5)
@@ -829,19 +971,26 @@ class Agent:
             "claude-haiku-4-5-20251001" if self.provider == "anthropic" else self._active_model,
         )
         try:
+            if self._interrupted():
+                raise RuntimeError("Interrupted")
+            self.budget.before_model_call()
             if self.provider == "anthropic":
                 resp = self.client.messages.create(
                     model=compaction_model,
-                    max_tokens=1024,
+                    max_tokens=min(1024, self.config.get("max_output_tokens", 1024)),
                     messages=[{"role": "user", "content": prompt}],
                 )
-                return resp.content[0].text
+                self._record_usage(getattr(resp, "usage", None))
+                return self._history_text(resp.content[0].text)
             else:
                 resp = self.client.chat.completions.create(
                     model=compaction_model,
-                    max_tokens=1024,
+                    max_tokens=min(1024, self.config.get("max_output_tokens", 1024)),
                     messages=[{"role": "user", "content": prompt}],
                 )
-                return resp.choices[0].message.content or ""
+                self._record_usage(getattr(resp, "usage", None))
+                return self._history_text(resp.choices[0].message.content or "")
+        except BudgetExceeded:
+            raise
         except Exception as e:
-            return f"[Summary unavailable: {e}]"
+            raise RuntimeError("Summary unavailable; original history retained") from e
